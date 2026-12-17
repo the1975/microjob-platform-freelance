@@ -1,0 +1,206 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Contract;
+use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Storage;
+
+class ContractController extends Controller
+{
+    use AuthorizesRequests;
+
+    public function index(Request $request)
+    {
+        $userId = Auth::id();
+        $status = $request->query('status', 'active');
+
+        $contracts = Contract::with(['jobListing', 'client', 'worker'])
+            ->where(function ($query) use ($userId) {
+                $query->where('client_id', $userId)
+                      ->orWhere('worker_id', $userId);
+            })
+            ->when($status !== 'all', function ($query) use ($status) {
+                $query->where('status', $status);
+            })
+            ->latest()
+            ->paginate(10);
+
+        return view('contracts.index', compact('contracts', 'status'));
+    }
+
+    public function show(Contract $contract)
+    {
+        // Hanya owner dan worker yang terlibat pada kontrak ini yang diizinkan
+        $this->authorize('view', $contract);
+
+        $contract->load(['jobListing', 'client', 'worker', 'application']);
+
+        return view('contracts.show', compact('contract'));
+    }
+    /**
+     * Worker menyerahkan hasil pekerjaan (file, tautan, atau catatan).
+     */
+    public function submitDeliverable(Request $request, Contract $contract)
+    {
+        $workerId = $contract->worker_id ?? $contract->application?->user_id;
+        abort_unless((int) Auth::id() === (int) $workerId, 403, 'Hanya pekerja pada kontrak ini yang dapat mengirim hasil pekerjaan.');
+
+        $validated = $request->validate([
+            'deliverable_file' => ['nullable', 'file', 'max:20480'], // maks 20 MB
+            'deliverable_url' => ['nullable', 'url', 'max:500'],
+            'deliverable_notes' => ['nullable', 'string', 'max:5000'],
+        ]);
+
+        if (
+            ! $request->hasFile('deliverable_file')
+            && empty($validated['deliverable_url'])
+            && empty(trim($validated['deliverable_notes'] ?? ''))
+        ) {
+            return back()
+                ->withInput()
+                ->withErrors([
+                    'deliverable' => 'Isi minimal salah satu: unggah file, masukkan tautan, atau tulis catatan hasil pekerjaan.',
+                ]);
+        }
+
+        $data = [
+            'deliverable_url' => $validated['deliverable_url'] ?? $contract->deliverable_url,
+            'deliverable_notes' => $validated['deliverable_notes'] ?? $contract->deliverable_notes,
+            'submitted_at' => now(),
+        ];
+
+        if ($request->hasFile('deliverable_file')) {
+            if (! empty($contract->deliverable_file_path) && Storage::disk('public')->exists($contract->deliverable_file_path)) {
+                Storage::disk('public')->delete($contract->deliverable_file_path);
+            }
+
+            $file = $request->file('deliverable_file');
+            $data['deliverable_file_path'] = $file->store('deliverables', 'public');
+            $data['deliverable_file_name'] = $file->getClientOriginalName();
+        }
+
+        $contract->update($data);
+
+        return redirect()
+            ->route('contracts.show', $contract)
+            ->with('success', 'Hasil pekerjaan berhasil diserahkan.');
+    }
+
+    /**
+     * Owner memeriksa hasil pekerjaan dan memilih menyetujui atau meminta revisi.
+     */
+    public function reviewDeliverable(Request $request, Contract $contract)
+    {
+        $ownerId = $contract->owner_id ?? $contract->client_id ?? $contract->jobListing?->user_id;
+        abort_unless(
+            (int) Auth::id() === (int) $ownerId,
+            403,
+            'Hanya pemberi kerja (owner) pada kontrak ini yang dapat mereview hasil pekerjaan.'
+        );
+
+        $validated = $request->validate([
+            'decision' => ['required', 'in:approve,revise'],
+            'revision_notes' => ['nullable', 'string', 'max:5000'],
+        ]);
+
+        if ($validated['decision'] === 'revise' && empty(trim($validated['revision_notes'] ?? ''))) {
+            return back()
+                ->withInput()
+                ->withErrors([
+                    'revision_notes' => 'Tuliskan catatan revisi agar pekerja mengetahui bagian yang perlu diperbaiki.',
+                ]);
+        }
+
+        if ($validated['decision'] === 'approve') {
+            $contract->update([
+                'review_status' => 'approved',
+                'revision_notes' => null,
+                'reviewed_at' => now(),
+                'status' => 'completed',
+                'completed_at' => $contract->completed_at ?? now(),
+            ]);
+
+            return redirect()
+                ->route('contracts.show', $contract)
+                ->with('success', 'Hasil pekerjaan disetujui dan kontrak ditandai selesai.');
+        }
+
+        $contract->update([
+            'review_status' => 'revision_requested',
+            'revision_notes' => $validated['revision_notes'],
+            'reviewed_at' => now(),
+            'status' => 'active',
+        ]);
+
+        return redirect()
+            ->route('contracts.show', $contract)
+            ->with('success', 'Permintaan revisi telah dikirimkan kepada pekerja.');
+    }
+    /**
+     * Worker memperbaiki dan mengirim ulang hasil revisi yang diminta oleh owner.
+     */
+    public function resubmitDeliverable(Request $request, Contract $contract)
+    {
+        $workerId = $contract->worker_id ?? $contract->application?->user_id;
+        abort_unless(
+            (int) Auth::id() === (int) $workerId,
+            403,
+            'Hanya pekerja pada kontrak ini yang dapat mengirim ulang hasil revisi.'
+        );
+
+        abort_if(
+            ($contract->status ?? 'active') === 'completed' || $contract->review_status === 'approved',
+            422,
+            'Kontrak ini sudah selesai dan disetujui, tidak dapat mengirim revisi lagi.'
+        );
+
+        $validated = $request->validate([
+            'deliverable_file' => ['nullable', 'file', 'max:20480'],
+            'deliverable_url' => ['nullable', 'url', 'max:500'],
+            'deliverable_notes' => ['nullable', 'string', 'max:5000'],
+        ]);
+
+        $hasExistingDeliverable = ! empty($contract->deliverable_file_path)
+            || ! empty($contract->deliverable_url)
+            || ! empty($contract->deliverable_notes);
+
+        if (
+            ! $hasExistingDeliverable
+            && ! $request->hasFile('deliverable_file')
+            && empty($validated['deliverable_url'])
+            && empty(trim($validated['deliverable_notes'] ?? ''))
+        ) {
+            return back()
+                ->withInput()
+                ->withErrors([
+                    'deliverable' => 'Isi minimal salah satu: unggah file perbaikan, tautan baru, atau catatan revisi.',
+                ]);
+        }
+
+        $data = [
+            'deliverable_url' => $validated['deliverable_url'] ?? $contract->deliverable_url,
+            'deliverable_notes' => $validated['deliverable_notes'] ?? $contract->deliverable_notes,
+            'review_status' => 'pending_review',
+            'submitted_at' => now(),
+        ];
+
+        if ($request->hasFile('deliverable_file')) {
+            if (! empty($contract->deliverable_file_path) && Storage::disk('public')->exists($contract->deliverable_file_path)) {
+                Storage::disk('public')->delete($contract->deliverable_file_path);
+            }
+
+            $file = $request->file('deliverable_file');
+            $data['deliverable_file_path'] = $file->store('deliverables', 'public');
+            $data['deliverable_file_name'] = $file->getClientOriginalName();
+        }
+
+        $contract->update($data);
+
+        return redirect()
+            ->route('contracts.show', $contract)
+            ->with('success', 'Hasil revisi berhasil dikirim ulang kepada owner untuk diperiksa kembali.');
+    }
+}
